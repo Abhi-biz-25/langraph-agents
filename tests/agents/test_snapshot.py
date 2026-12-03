@@ -5,6 +5,7 @@ import zipfile
 
 import pytest
 from langraph import repo_snapshot
+from langraph.github_api import GitHubClient
 from langraph.repo_snapshot import extract_zip, prepare_workspace
 
 
@@ -63,7 +64,7 @@ async def test_falls_back_to_local_when_github_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(repo_snapshot.settings, "GITHUB_PERSONAL_ACCESS_TOKEN", "t")
     monkeypatch.setattr(repo_snapshot.settings, "AGENT_SNAPSHOT_DIR", tmp_path / "cache")
     monkeypatch.setattr(repo_snapshot.settings, "AGENT_WORKSPACE", tmp_path)
-    monkeypatch.setattr(repo_snapshot, "_head_sha", boom)
+    monkeypatch.setattr(GitHubClient, "head_sha", boom)
     assert await prepare_workspace() == (tmp_path, "local checkout")
 
 
@@ -79,7 +80,7 @@ async def test_a_cached_snapshot_is_reused_without_downloading(tmp_path, monkeyp
 
     monkeypatch.setattr(repo_snapshot.settings, "GITHUB_PERSONAL_ACCESS_TOKEN", "t")
     monkeypatch.setattr(repo_snapshot.settings, "AGENT_SNAPSHOT_DIR", cache)
-    monkeypatch.setattr(repo_snapshot, "_head_sha", sha)
+    monkeypatch.setattr(GitHubClient, "head_sha", sha)
     path, label = await prepare_workspace()  # would raise on any real download: no network mock is installed
     assert path == dest and label == "github:acme/demo@abcdef1"
 

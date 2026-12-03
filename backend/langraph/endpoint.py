@@ -22,6 +22,8 @@ async def run(request: AgentRequest):
             {
                 "source": result.get("source"),
                 "candidate_files": result.get("candidate_files"),
+                "intent": result.get("intent"),
+                "trace": result.get("trace"),
                 "diagnosis": result.get("diagnosis"),
                 "plan": result.get("plan"),
                 "proposed_patch": result.get("proposed_patch"),

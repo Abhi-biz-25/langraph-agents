@@ -3,7 +3,7 @@
 Safety model (enforced in code, not by prompting):
 - The repo, base branch and branch name are fixed here; the model cannot choose them.
 - The model only gets `replace_in_file`; branch/PR/commit calls are made by this module.
-- Nothing in this module can merge a PR, delete a file or touch the base branch.
+- Nothing in this module can merge a PR, delete a file or touch the base branch: GitHubClient has no such methods.
 """
 
 import difflib
@@ -15,12 +15,11 @@ from dataclasses import dataclass, field
 from config import settings
 from helpers.log import get_logger
 from langchain_core.tools import BaseTool, tool
-from langchain_mcp_adapters.client import MultiServerMCPClient
+
+from langraph.github_api import GitHubClient, get_client
 
 logger = get_logger(__name__)
 
-# Only these MCP tools are ever loaded for writing; merge/delete/etc. are never exposed.
-_WRITE_MCP_TOOLS = {"create_branch", "create_or_update_file", "create_pull_request", "get_file_contents"}
 _DENIED_PARTS = {".git", ".venv", "node_modules", "__pycache__", "models", "vector_store"}
 _DENIED_NAMES = {".env"}
 MAX_EDIT_CHARS = 20_000
@@ -29,32 +28,6 @@ MAX_EDIT_CHARS = 20_000
 def _slug(text: str) -> str:
     words = re.findall(r"[a-z0-9]+", text.lower())[:5]
     return "-".join(words) or "change"
-
-
-def _text_blocks(result) -> list[str]:
-    items = result if isinstance(result, list) else [result]
-    return [str(i["text"]) if isinstance(i, dict) and "text" in i else str(i) for i in items]
-
-
-def parse_file_result(result) -> tuple[str, str]:
-    """Parse get_file_contents output into (sha, content). Raises ValueError if not a text file."""
-    blocks = _text_blocks(result)
-    m = re.search(r"SHA: ([0-9a-f]{40})", blocks[0]) if blocks else None
-    if not m or len(blocks) < 2:
-        raise ValueError(f"not a readable text file: {blocks[0][:120] if blocks else 'empty response'}")
-    return m.group(1), blocks[1]
-
-
-def raise_if_error(result, action: str) -> None:
-    """The GitHub MCP server reports failures (e.g. 403) as ordinary text, not exceptions."""
-    text = " ".join(_text_blocks(result)).strip()
-    low = text.lower()
-    if low.startswith(("failed", "error")) or "resource not accessible" in low:
-        raise (
-            PermissionError(f"{action} failed: {text[:250]}")
-            if "not accessible" in low
-            else RuntimeError(f"{action} failed: {text[:250]}")
-        )
 
 
 def _check_path(path: str) -> str:
@@ -113,7 +86,7 @@ class PRSession:
     """One agent run's write session: one branch, a list of edits, at most one PR."""
 
     issue: str
-    mcp: dict[str, BaseTool]
+    gh: GitHubClient
     plan: str = ""  # only files named in the issue or plan may be edited
     owner: str = ""
     repo: str = ""
@@ -130,16 +103,10 @@ class PRSession:
         self.base = settings.AGENT_PR_BASE
         self.branch = f"{settings.AGENT_PR_BRANCH_PREFIX}{_slug(self.issue)}-{uuid.uuid4().hex[:6]}"
 
-    def _target(self) -> dict:
-        return {"owner": self.owner, "repo": self.repo}
-
     async def _ensure_branch(self) -> None:
         if self.branch_ready:
             return
-        result = await self.mcp["create_branch"].ainvoke(
-            {**self._target(), "branch": self.branch, "from_branch": self.base}
-        )
-        raise_if_error(result, "create_branch")
+        await self.gh.create_branch(self.branch, self.base)
         self.branch_ready = True
         logger.info("created branch %s", self.branch)
 
@@ -160,25 +127,14 @@ class PRSession:
         # Read from the branch once it exists, otherwise from the base. The branch is only created after the
         # edit is known to apply, so a failed edit never leaves an empty branch on GitHub.
         ref = self.branch if self.branch_ready else self.base
-        got = await self.mcp["get_file_contents"].ainvoke({**self._target(), "path": path, "ref": f"refs/heads/{ref}"})
-        sha, content = parse_file_result(got)
+        sha, content = await self.gh.get_file(path, ref)
 
         try:
             updated, count, loose = apply_replacement(content, old_text, new_text, replace_all)
         except EditError as e:
             return f"Error: {e}"
         await self._ensure_branch()  # the branch starts at the base, so the file's SHA is the same on it
-        result = await self.mcp["create_or_update_file"].ainvoke(
-            {
-                **self._target(),
-                "path": path,
-                "content": updated,
-                "message": f"agent: update {path}",
-                "branch": self.branch,
-                "sha": sha,
-            }
-        )
-        raise_if_error(result, "create_or_update_file")
+        await self.gh.put_file(path, updated, f"agent: update {path}", self.branch, sha)
         if path not in self.edited_files:
             self.edited_files.append(path)
         note = " (matched ignoring indentation; the file's own indentation was kept)" if loose else ""
@@ -193,44 +149,21 @@ class PRSession:
             "---\n_Opened automatically by the agents. Review the diff and check the task is "
             "actually accomplished before merging._"
         )
-        result = await self.mcp["create_pull_request"].ainvoke(
-            {
-                **self._target(),
-                "title": f"[agent] {self.issue.strip().splitlines()[0][:70]}",
-                "head": self.branch,
-                "base": self.base,
-                "body": body[:60_000],
-            }
+        self.pr_url = await self.gh.create_pull_request(
+            title=f"[agent] {self.issue.strip().splitlines()[0][:70]}",
+            head=self.branch,
+            base=self.base,
+            body=body[:60_000],
         )
-        raise_if_error(result, "create_pull_request")
-        m = re.search(r"https://github\.com/[^\s\"']+/pull/\d+", " ".join(_text_blocks(result)))
-        self.pr_url = m.group(0) if m else ""
         return self.pr_url
 
 
 async def start_pr_session(issue: str, plan: str = "") -> PRSession | None:
-    """Connect to the GitHub MCP server with write access for this run. None if unavailable."""
-    token = settings.GITHUB_PERSONAL_ACCESS_TOKEN
-    if not (settings.AGENT_PR_ENABLED and token):
+    """Open the write session for this run. None (diff-only mode) when PRs are disabled or there is no token."""
+    gh = get_client()
+    if not (settings.AGENT_PR_ENABLED and gh):
         return None
-    client = MultiServerMCPClient(
-        {
-            "github-write": {
-                "transport": "streamable_http",
-                "url": settings.GITHUB_MCP_URL,
-                "headers": {"Authorization": f"Bearer {token}", "X-MCP-Toolsets": "repos,pull_requests"},
-            }
-        }
-    )
-    try:
-        tools = {t.name: t for t in await client.get_tools() if t.name in _WRITE_MCP_TOOLS}
-    except Exception as e:  # noqa: BLE001
-        logger.warning("GitHub write MCP unavailable: %s", type(e).__name__)
-        return None
-    if _WRITE_MCP_TOOLS - tools.keys():
-        logger.warning("GitHub write MCP is missing tools: %s", _WRITE_MCP_TOOLS - tools.keys())
-        return None
-    return PRSession(issue=issue, mcp=tools, plan=plan)
+    return PRSession(issue=issue, gh=gh, plan=plan)
 
 
 def build_edit_tool(session: PRSession) -> BaseTool:

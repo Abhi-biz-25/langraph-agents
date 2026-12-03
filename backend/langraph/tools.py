@@ -4,6 +4,7 @@ The workspace is a per-run folder (a snapshot of the target GitHub repo, see rep
 ContextVar; when none is set it falls back to AGENT_WORKSPACE.
 """
 
+import json
 import re
 from contextvars import ContextVar
 from pathlib import Path
@@ -11,7 +12,8 @@ from pathlib import Path
 from config import settings
 from helpers.log import get_logger
 from langchain_core.tools import BaseTool, tool
-from langchain_mcp_adapters.client import MultiServerMCPClient
+
+from langraph.github_api import GitHubClient, GitHubError, get_client
 
 logger = get_logger(__name__)
 
@@ -96,33 +98,89 @@ def grep_code(pattern: str, directory: str = ".") -> str:
 READ_ONLY_TOOLS = [list_files, read_file, grep_code]
 
 
-async def load_github_tools() -> list[BaseTool]:
-    """Load read-only GitHub tools from the hosted GitHub MCP server.
+def _compact(item: dict, keys: tuple[str, ...]) -> dict:
+    """Keep only the fields a model needs: raw GitHub JSON is huge and wastes a small model's context."""
+    return {k: item.get(k) for k in keys if k in item}
 
-    Returns [] when no token is configured or the server is unreachable, so the
-    agents keep working with the local file tools only.
-    """
-    token = settings.GITHUB_PERSONAL_ACCESS_TOKEN
-    if not token:
-        return []
-    client = MultiServerMCPClient(
-        {
-            "github": {
-                "transport": "streamable_http",
-                "url": settings.GITHUB_MCP_URL,
-                "headers": {
-                    "Authorization": f"Bearer {token}",
-                    "X-MCP-Readonly": "true",  # server only exposes read tools
-                    "X-MCP-Toolsets": settings.GITHUB_MCP_TOOLSETS,
-                },
-            }
+
+def build_github_tools(gh: GitHubClient) -> list[BaseTool]:
+    """Read-only GitHub tools (history, issues, pull requests) for the investigator and planner."""
+
+    async def call(fn, *args, **kwargs) -> str:
+        try:
+            return json.dumps(await fn(*args, **kwargs), indent=1, default=str)
+        except GitHubError as e:
+            return f"Error: {e}"
+
+    def commit(c: dict) -> dict:
+        info = c.get("commit", {})
+        return {
+            "sha": c.get("sha", "")[:10],
+            "message": info.get("message", "")[:200],
+            "author": info.get("author", {}).get("name"),
+            "date": info.get("author", {}).get("date"),
         }
-    )
-    try:
-        tools = await client.get_tools()
-    except Exception as e:  # noqa: BLE001 - network/auth errors must not break the agents
-        logger.warning("GitHub MCP unavailable, continuing without it: %s", type(e).__name__)
+
+    def issue(i: dict) -> dict:
+        return {**_compact(i, ("number", "title", "state", "html_url")), "body": (i.get("body") or "")[:500]}
+
+    @tool
+    async def list_commits(path: str = "", limit: int = 10) -> str:
+        """List recent commits on the main branch, optionally only those touching `path`."""
+        return await call(lambda: _map(gh.list_commits(path, min(limit, 20)), commit))
+
+    @tool
+    async def get_commit(sha: str) -> str:
+        """Show one commit: its message and the files it changed."""
+
+        async def run():
+            c = await gh.get_commit(sha)
+            return {
+                **commit(c),
+                "files": [
+                    _compact(f, ("filename", "status", "additions", "deletions")) for f in c.get("files", [])[:30]
+                ],
+            }
+
+        return await call(run)
+
+    @tool
+    async def list_issues(state: str = "open", limit: int = 10) -> str:
+        """List issues of the repository (state: open, closed or all)."""
+        return await call(lambda: _map(gh.list_issues(state, min(limit, 20)), issue))
+
+    @tool
+    async def get_issue(number: int) -> str:
+        """Show one issue by number."""
+        return await call(lambda: _one(gh.get_issue(number), issue))
+
+    @tool
+    async def list_pull_requests(state: str = "open", limit: int = 10) -> str:
+        """List pull requests of the repository (state: open, closed or all)."""
+        return await call(lambda: _map(gh.list_pull_requests(state, min(limit, 20)), issue))
+
+    @tool
+    async def get_pull_request(number: int) -> str:
+        """Show one pull request by number."""
+        return await call(lambda: _one(gh.get_pull_request(number), issue))
+
+    tools = [list_commits, get_commit, list_issues, get_issue, list_pull_requests, get_pull_request]
+    return [t for t in tools if t.name in settings.GITHUB_READ_TOOLS]
+
+
+async def _map(awaitable, fn) -> list:
+    return [fn(x) for x in await awaitable]
+
+
+async def _one(awaitable, fn) -> dict:
+    return fn(await awaitable)
+
+
+async def load_github_tools() -> list[BaseTool]:
+    """The read-only GitHub tools, or [] when no token is configured (the agents then use the local file tools only)."""
+    gh = get_client()
+    if gh is None:
         return []
-    tools = [t for t in tools if t.name in settings.GITHUB_MCP_TOOLS]
-    logger.info("Loaded %d GitHub MCP tools", len(tools))
+    tools = build_github_tools(gh)
+    logger.info("Loaded %d GitHub tools", len(tools))
     return tools

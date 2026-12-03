@@ -31,8 +31,11 @@ def test_tools_use_the_run_workspace_and_keep_the_sandbox(tmp_path, monkeypatch)
 def test_graph_runs_the_locator_first():
     g = graph.build_graph().get_graph()
     edges = {(e.source, e.target) for e in g.edges}
-    assert ("__start__", "locator") in edges and ("locator", "investigator") in edges
-    assert {("investigator", "planner"), ("planner", "coder"), ("coder", "__end__")} <= edges
+    assert {("__start__", "locator"), ("locator", "orchestrator")} <= edges
+    # every agent reports back to the orchestrator, which decides the next step (or the end)
+    assert {("investigator", "orchestrator"), ("planner", "orchestrator"), ("coder", "orchestrator")} <= edges
+    assert {("orchestrator", "investigator"), ("orchestrator", "planner"), ("orchestrator", "coder")} <= edges
+    assert ("orchestrator", "__end__") in edges
 
 
 def test_run_agents_sets_and_clears_the_workspace(tmp_path, monkeypatch):

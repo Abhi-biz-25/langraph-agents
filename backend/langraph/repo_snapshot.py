@@ -1,7 +1,7 @@
 """Download a snapshot of the target GitHub repo so the agents read exactly the code they will edit.
 
 The snapshot is the repo at AGENT_PR_BASE, cached on disk by commit SHA: the first run after `main` moves
-downloads it, later runs reuse it. Uses the same GitHub token as the MCP connection, read-only.
+downloads it, later runs reuse it. Uses the GitHub client (github_api.py), read-only.
 """
 
 import io
@@ -9,13 +9,13 @@ import shutil
 import zipfile
 from pathlib import Path
 
-import httpx
 from config import settings
 from helpers.log import get_logger
 
+from langraph.github_api import get_client
+
 logger = get_logger(__name__)
 
-API = "https://api.github.com"
 MAX_FILES = 20_000
 MAX_UNCOMPRESSED_BYTES = 150 * 1024 * 1024
 MAX_DOWNLOAD_BYTES = 80 * 1024 * 1024
@@ -72,45 +72,32 @@ def _prune(cache: Path, keep: Path) -> None:
         _marker(old).unlink(missing_ok=True)
 
 
-async def _head_sha(client: httpx.AsyncClient, owner: str, repo: str, ref: str) -> str:
-    r = await client.get(f"{API}/repos/{owner}/{repo}/commits/{ref}", headers={"Accept": "application/vnd.github.sha"})
-    r.raise_for_status()
-    return r.text.strip()
-
-
 async def prepare_workspace() -> tuple[Path, str]:
     """Return (folder the agents read from, human-readable source label).
 
     Falls back to the local checkout (AGENT_WORKSPACE) if the snapshot is disabled or cannot be fetched.
     """
     local = (settings.AGENT_WORKSPACE, "local checkout")
-    token = settings.GITHUB_PERSONAL_ACCESS_TOKEN
-    if not (settings.AGENT_SNAPSHOT_ENABLED and token):
+    gh = get_client()
+    if not (settings.AGENT_SNAPSHOT_ENABLED and gh):
         return local
-    owner, _, repo = settings.AGENT_PR_REPO.partition("/")
     try:
-        async with httpx.AsyncClient(
-            timeout=60,
-            follow_redirects=True,
-            headers={"Authorization": f"Bearer {token}", "X-GitHub-Api-Version": "2022-11-28"},
-        ) as client:
-            sha = await _head_sha(client, owner, repo, settings.AGENT_PR_BASE)
-            cache = settings.AGENT_SNAPSHOT_DIR
-            cache.mkdir(parents=True, exist_ok=True)
-            dest = cache / f"{owner}__{repo}__{sha[:12]}"
-            label = f"github:{owner}/{repo}@{sha[:7]}"
-            if dest.is_dir() and _marker(dest).exists():
-                return dest, label
-            logger.info("downloading snapshot of %s/%s@%s", owner, repo, sha[:7])
-            resp = await client.get(f"{API}/repos/{owner}/{repo}/zipball/{sha}")
-            resp.raise_for_status()
-            if len(resp.content) > MAX_DOWNLOAD_BYTES:
-                raise ValueError("snapshot download is too large")
-            n = extract_zip(resp.content, dest)
-            _marker(dest).touch()
-            _prune(cache, dest)
-            logger.info("snapshot ready: %d files at %s", n, dest.name)
+        sha = await gh.head_sha(settings.AGENT_PR_BASE)
+        cache = settings.AGENT_SNAPSHOT_DIR
+        cache.mkdir(parents=True, exist_ok=True)
+        dest = cache / f"{gh.owner}__{gh.repo}__{sha[:12]}"
+        label = f"github:{gh.owner}/{gh.repo}@{sha[:7]}"
+        if dest.is_dir() and _marker(dest).exists():
             return dest, label
+        logger.info("downloading snapshot of %s/%s@%s", gh.owner, gh.repo, sha[:7])
+        data = await gh.download_zip(sha)
+        if len(data) > MAX_DOWNLOAD_BYTES:
+            raise ValueError("snapshot download is too large")
+        n = extract_zip(data, dest)
+        _marker(dest).touch()
+        _prune(cache, dest)
+        logger.info("snapshot ready: %d files at %s", n, dest.name)
+        return dest, label
     except Exception as e:  # noqa: BLE001 - never block a run because the snapshot failed
         logger.warning("snapshot unavailable, using the local checkout instead: %s", type(e).__name__)
         return local

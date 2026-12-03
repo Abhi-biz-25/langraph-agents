@@ -7,7 +7,7 @@ What happens, step by step, when someone sends a request to `POST /agents/run`.
 - [3. The graph and its shared state](#3-the-graph-and-its-shared-state)
 - [4. The locator and the three agents](#4-the-locator-and-the-three-agents)
 - [5. The tool loop (how every agent thinks)](#5-the-tool-loop-how-every-agent-thinks)
-- [6. Tools and the two GitHub MCP connections](#6-tools-and-the-two-github-mcp-connections)
+- [6. Tools and the GitHub API](#6-tools-and-the-github-api)
 - [7. The write path: from edit to pull request](#7-the-write-path-from-edit-to-pull-request)
 - [8. Safety rules](#8-safety-rules)
 - [9. What comes back (response and `pr_error`)](#9-what-comes-back-response-and-pr_error)
@@ -32,13 +32,13 @@ flowchart LR
     PR --> H{{You review<br/>and merge}}
 ```
 
-Three external systems are involved (the snapshot and the MCP server both come from GitHub):
+Three external systems are involved (the snapshot and the GitHub API both come from GitHub):
 
 | System | Used for | Configured by |
 |---|---|---|
 | **LLM** (Groq-hosted open model, or local llama.cpp) | Every agent's reasoning | `AGENT_LLM_*` |
 | **Repo snapshot** (the target GitHub repo at `main`, downloaded per run and cached by commit) | Finding and reading code | `AGENT_SNAPSHOT_*`, `AGENT_PR_REPO` |
-| **GitHub MCP server** | Reading repos/issues/PRs, and writing the branch + PR | `GITHUB_*`, `AGENT_PR_*` |
+| **GitHub REST API** ([github_api.py](github_api.py)) | Reading commits/issues/PRs, and writing the branch + PR | `GITHUB_*`, `AGENT_PR_*` |
 
 ---
 
@@ -52,7 +52,7 @@ sequenceDiagram
     participant G as LangGraph
     participant LLM as LLM (Groq or llama.cpp)
     participant FS as Local file tools
-    participant MCP as GitHub MCP
+    participant API as GitHub API
     participant GH as GitHub
 
     User->>API: POST /agents/run {issue}
@@ -67,34 +67,34 @@ sequenceDiagram
     end
 
     rect rgb(235, 245, 255)
-    Note over G,MCP: Node 1: investigator (read-only, starts from the candidates)
+    Note over G,API: Node 1: investigator (read-only, starts from the candidates)
     loop up to 8 steps
         G->>LLM: messages + tool list
         LLM-->>G: tool call or final answer
         G->>FS: list_files / read_file / grep_code
-        G->>MCP: read tools (commits, issues, file contents ...)
+        G->>API: read tools (commits, issues, PRs)
     end
     Note over G: state.diagnosis written
     end
 
     rect rgb(235, 255, 240)
-    Note over G,MCP: Node 2: planner (read-only)
+    Note over G,API: Node 2: planner (read-only)
     G->>LLM: same loop, input = issue + diagnosis
     Note over G: state.plan written
     end
 
     rect rgb(255, 245, 230)
     Note over G,GH: Node 3: coder (the only node that writes)
-    G->>MCP: open write session (4 tools, fixed repo)
+    G->>API: open write session (fixed repo)
     loop up to 8 steps
         G->>LLM: messages + coder tools
         LLM-->>G: replace_in_file(path, old_text, new_text)
-        G->>MCP: create_branch (first edit only)
-        G->>MCP: get_file_contents, then create_or_update_file
-        MCP->>GH: commit on agent/... branch
+        G->>API: create_branch (first edit only)
+        G->>API: get file, then update file
+        API->>GH: commit on agent/... branch
     end
-    G->>MCP: create_pull_request (called by code, not by the model)
-    MCP->>GH: open PR into main
+    G->>API: create_pull_request (called by code, not by the model)
+    API->>GH: open PR into main
     Note over G: state.branch, pr_url, pr_error, proposed_patch written
     end
 
@@ -208,7 +208,7 @@ The loop **returns a string, never raises**. A failure comes back as a text such
 
 ---
 
-## 6. Tools and the two GitHub MCP connections
+## 6. Tools and the GitHub API
 
 ### Local file tools ([tools.py](tools.py))
 
@@ -220,29 +220,30 @@ Sandboxed to the run's workspace: the repo snapshot (or `AGENT_WORKSPACE`, the l
 | `read_file(path)` | File text with each line prefixed `N\| ` (the prefix is not part of the file), truncated at 12,000 chars |
 | `grep_code(pattern, directory)` | Up to 50 matches as `path:line: text` |
 
-### GitHub MCP: two separate connections
+### GitHub REST API: one module, two uses
 
-The server is GitHub's hosted MCP server at `https://api.githubcopilot.com/mcp/` over HTTP, authenticated with your personal access token. Nothing stays connected: each node opens a fresh request, lists tools, and calls what it needs. Both connections use the same token but expose very different powers.
+Every GitHub call goes through one class, `GitHubClient` in [github_api.py](github_api.py) (plain REST over `httpx`, authenticated with your token). Nothing stays connected: each call is one HTTP request. The model and the code use it very differently.
 
 ```mermaid
 flowchart TB
     subgraph model [What the MODEL can use]
         direction TB
         L[Local file tools]
-        R["Read-only GitHub tools (6)<br/>header X-MCP-Readonly: true<br/>list_commits, get_commit, list_issues,<br/>issue_read, list_pull_requests,<br/>pull_request_read"]
+        R["Read-only GitHub tools (6)<br/>list_commits, get_commit, list_issues,<br/>get_issue, list_pull_requests,<br/>get_pull_request"]
         W["replace_in_file (1 tool)<br/>coder only"]
     end
     subgraph code [What only the CODE can use]
         direction TB
-        M["Write MCP (4 tools)<br/>create_branch, get_file_contents,<br/>create_or_update_file, create_pull_request"]
+        M["Write calls (4)<br/>create_branch, get_file,<br/>put_file, create_pull_request"]
     end
     W -->|calls, with a fixed repo, branch and base| M
     R --> GH[(GitHub)]
     M --> GH
 ```
 
-- **Read connection** ([tools.py](tools.py), `load_github_tools`): read-only header, toolsets `repos,issues,pull_requests`, then filtered to the 6-tool allowlist `GITHUB_MCP_TOOLS` (history, issues and PRs). File reading and code search are deliberately left out: the repo snapshot covers them, and each extra tool definition uses up a small model's limited context. Returns `[]` if there is no token or GitHub is unreachable, and the agents carry on with local tools.
-- **Write connection** ([pr_tools.py](pr_tools.py), `start_pr_session`): no read-only header, toolsets `repos,pull_requests`, and only 4 named tools are kept. **The model never sees these.** Merge, delete and push-to-branch tools are never loaded.
+- **Read tools** ([tools.py](tools.py), `build_github_tools`): history, issues and PRs, trimmed to the fields a model needs and limited to the allow-list `GITHUB_READ_TOOLS`. File reading and code search are deliberately left out: the repo snapshot covers them, and each extra tool definition uses up a small model's limited context. `load_github_tools` returns `[]` if there is no token.
+- **Write calls** ([pr_tools.py](pr_tools.py), `PRSession`): **the model never sees these.** `GitHubClient` has no merge, delete or push method, so those can never be called.
+- **Changing environment** touches only `.env` or `github_api.py`: GitHub Enterprise Server (`GITHUB_API_URL=https://<host>/api/v3`), a proxy (`GITHUB_PROXY`), an internal certificate authority (`GITHUB_CA_BUNDLE`), or another auth scheme such as a GitHub App (`GitHubClient.auth_headers`). Callers only use the client's methods, so tests pass a fake object instead of the network.
 
 ---
 
@@ -287,7 +288,7 @@ These are enforced in code, not left to the prompt.
 |---|---|---|
 | Repo, base branch and branch name are fixed | `PRSession`, `AGENT_PR_*` | The model writing to another repo, or to `main` |
 | The model gets only `replace_in_file` | `build_edit_tool` | Direct branch, commit or PR calls from the model |
-| No merge, delete or push tools are ever loaded | `_WRITE_MCP_TOOLS` | Anything that could change `main` without review |
+| No merge, delete or push method exists | `GitHubClient` (github_api.py) | Anything that could change `main` without review |
 | **Plan must name the file** | `replace_in_file` check | Edits to unrelated files. (Found in testing: the model once tried to edit `README.md` on an unrelated request.) |
 | Path deny-list | `_check_path` | Touching `.env`, `.git`, `models`, `vector_store`, `..` paths |
 | At most 5 files per run | `AGENT_PR_MAX_FILES` | Runaway changes |
@@ -340,7 +341,7 @@ Watch the text of `diagnosis`, `plan` and `proposed_patch`: if one starts with *
 | Model repeats an identical tool call | Replies "already made this exact call" | No effect except a skipped step |
 | Step limit (8) reached | Returns `Stopped: step limit reached ...` | Often still fine for the coder if it already edited |
 | GitHub returns 403 on a write | Marks the session fatal, stops writing | `pr_error` mentions "not accessible" |
-| GitHub read MCP unreachable | Continues with local tools only | `WARNING ... GitHub MCP unavailable` |
+| GitHub unreachable or token missing | Read tools are skipped; the agents continue with the local file tools | no GitHub tools in the log |
 | Anything unexpected | HTTP 500 with `{"error": ...}` | Stack trace in the log |
 
 ---
@@ -362,9 +363,11 @@ All settings live in [`backend/config.py`](../config.py) and are read from `.env
 | `AGENT_CANDIDATE_CHARS` | 4500 | Max characters of candidate code |
 | `AGENT_WORKSPACE` | repo root | Fallback folder when the snapshot is unavailable |
 | `GITHUB_PERSONAL_ACCESS_TOKEN` | empty | Empty disables all GitHub access |
-| `GITHUB_MCP_URL` | `https://api.githubcopilot.com/mcp/` | Hosted GitHub MCP server |
-| `GITHUB_MCP_TOOLSETS` | `repos,issues,pull_requests` | Toolsets for the read connection |
-| `GITHUB_MCP_TOOLS` | 6 read tools | Allow-list given to the model |
+| `GITHUB_API_URL` | `https://api.github.com` | GitHub Enterprise Server: `https://<host>/api/v3` |
+| `GITHUB_API_TIMEOUT` | 60 | Seconds per request |
+| `GITHUB_CA_BUNDLE` | empty | PEM file of an internal certificate authority |
+| `GITHUB_PROXY` | empty | e.g. `http://proxy.company.com:8080` |
+| `GITHUB_READ_TOOLS` | 6 read tools | Allow-list given to the model |
 | `AGENT_PR_ENABLED` | true | `false` forces diff-only mode |
 | `AGENT_PR_REPO` | `your-user/your-repo` | The repo PRs are opened in |
 | `AGENT_PR_BASE` | `main` | The branch PRs target |
@@ -402,9 +405,10 @@ backend/langraph/
 ├── graph.py       the StateGraph: locator -> investigator -> planner -> coder
 ├── nodes.py       the three agents, prompts, LLM setup, the tool loop and its guards
 ├── state.py       AgentState (the shared dictionary)
-├── tools.py       file tools (read the run's workspace) + read-only GitHub MCP loader
+├── tools.py       file tools (read the run's workspace) + read-only GitHub tools
 ├── retrieval.py   the locator: BM25 ranking of the repo's code against the request
 ├── repo_snapshot.py  downloads and caches the target repo (zip) for the agents to read
+├── github_api.py  GitHubClient: the only module that talks to GitHub (REST)
 ├── pr_tools.py    PRSession: branch, edit, pull request; the safety checks
 └── endpoint.py    POST /agents/run (registered in backend/api/routes.py)
 ```
