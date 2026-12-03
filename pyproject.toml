@@ -14,7 +14,6 @@ httpx = "~=0.28.1"
 openai = "~=2.41.0"
 langgraph = "^1.2.24"
 langchain-openai = "<1.8"
-langchain-mcp-adapters = "^0.3.2"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "~=9.0.2"

@@ -37,18 +37,22 @@ class Settings(BaseSettings):
     AGENT_CANDIDATE_CHUNKS: int = 6
     AGENT_CANDIDATE_CHARS: int = 4500
 
-    # GitHub MCP (hosted server). Disabled unless a token is set.
-    GITHUB_PERSONAL_ACCESS_TOKEN: str = ""
-    GITHUB_MCP_URL: str = "https://api.githubcopilot.com/mcp/"
-    GITHUB_MCP_TOOLSETS: str = "repos,issues,pull_requests"
-    # Only these (read-only) tools are given to the agents
-    GITHUB_MCP_TOOLS: list[str] = [
+    # GitHub REST API (see langraph/github_api.py: every GitHub call goes through that one module)
+    GITHUB_PERSONAL_ACCESS_TOKEN: str = ""  # empty disables all GitHub access
+    # github.com: https://api.github.com   |   GitHub Enterprise Server: https://<host>/api/v3
+    GITHUB_API_URL: str = "https://api.github.com"
+    GITHUB_API_TIMEOUT: int = 60  # seconds per request
+    GITHUB_CA_BUNDLE: str = ""  # path to a PEM file, for an internal certificate authority
+    GITHUB_PROXY: str = ""  # e.g. http://proxy.company.com:8080
+    # Read-only GitHub tools given to the agents (history, issues, PRs). File reading and code search are left out:
+    # the repo snapshot already covers them. Remove names here to give the model fewer tools.
+    GITHUB_READ_TOOLS: list[str] = [
         "list_commits",
         "get_commit",
         "list_issues",
-        "issue_read",
+        "get_issue",
         "list_pull_requests",
-        "pull_request_read",
+        "get_pull_request",
     ]
 
     # LLM used by the agents. Empty = the local llama.cpp server above.

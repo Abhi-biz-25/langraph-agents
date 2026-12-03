@@ -23,8 +23,12 @@ INVESTIGATOR_PROMPT = """You are the Investigator agent. Find the root cause of 
 You are given candidate code from the repository, ranked by relevance to the issue: start from it, and use the
 tools to confirm and to look further (repository files, and GitHub issues/PRs when available). The user does not
 name files, so you must identify them. Do NOT propose fixes.
-Finish with a diagnosis: root cause, evidence (file:line), and the suspected files/functions, each file named by
-its exact path relative to the repository root."""
+If the request asks to ADD or CHANGE something (not to fix a bug), there is no bug to find: identify the files and
+the exact place where the change belongs. What the request wants to add usually does not exist yet, so a search for
+it that finds nothing is an expected result: say so, do not repeat that search, and move on. Use at most about 5
+tool calls, then answer.
+Finish with a diagnosis: root cause (or, for a change request, where the change belongs), evidence (file:line), and
+the suspected files/functions, each file named by its exact path relative to the repository root."""
 
 PLANNER_PROMPT = """You are the Planner agent. Given the issue and the diagnosis, decide exactly which code must change.
 Use the tools to confirm file contents. Do NOT write code.
@@ -65,7 +69,12 @@ def _classify_llm_error(e: Exception) -> str:
         return "too_large"  # retrying the same request can never succeed
     if "429" in text or "rate_limit" in text or "rate limit" in text:
         return "rate_limit"
-    if "tool_use_failed" in text or "not in request.tools" in text or "tool call validation failed" in text:
+    if (
+        "tool_use_failed" in text
+        or "not in request.tools" in text
+        or "tool call validation failed" in text
+        or "output_parse_failed" in text  # the model produced a malformed tool call / reply; ask it to try again
+    ):
         return "bad_tool"
     return "fatal"
 
@@ -73,6 +82,8 @@ def _classify_llm_error(e: Exception) -> str:
 def _error_detail(e: Exception) -> str:
     """Short, model-readable reason from a provider's tool-call validation error."""
     text = str(e)
+    if "output_parse_failed" in text:
+        return "your last reply could not be parsed; call one tool with valid JSON arguments, or give your final answer"
     marker = "tool call validation failed"
     i = text.lower().rfind(marker)
     detail = text[i + len(marker) :] if i >= 0 else text
@@ -90,7 +101,26 @@ def _shrink_history(messages: list[BaseMessage], budget: int = MAX_HISTORY_CHARS
             m.content = "[earlier tool output omitted]"
 
 
-async def _run_with_tools(system: str, user: str, tools_override: list[BaseTool] | None = None) -> str:
+WRAP_UP_PROMPT = (
+    "You have no tool calls left. Do not call any tool. Give your final answer now, from what you have learned so far."
+)
+
+
+async def _wrap_up(messages: list[BaseMessage]) -> str:
+    """After the step limit: one last call with no tools, so the agent's findings are not lost."""
+    _shrink_history(messages, SQUEEZED_HISTORY_CHARS)
+    try:
+        reply = await _llm().ainvoke([*messages, HumanMessage(WRAP_UP_PROMPT)])
+    except Exception as e:  # noqa: BLE001
+        logger.warning("wrap-up call failed: %s", str(e)[:200])
+        return "Stopped: step limit reached before a final answer."
+    text = str(reply.content).strip()
+    return text or "Stopped: step limit reached before a final answer."
+
+
+async def _run_with_tools(  # noqa: C901 - one ReAct loop with its recovery branches
+    system: str, user: str, tools_override: list[BaseTool] | None = None, wrap_up: bool = False
+) -> str:
     """Minimal ReAct loop: call the model, execute the requested tools, repeat."""
     all_tools: list[BaseTool] = tools_override or [*READ_ONLY_TOOLS, *await load_github_tools()]
     tools = {t.name: t for t in all_tools}
@@ -151,6 +181,8 @@ async def _run_with_tools(system: str, user: str, tools_override: list[BaseTool]
             if len(text) > MAX_TOOL_RESULT_CHARS:
                 text = text[:MAX_TOOL_RESULT_CHARS] + "\n...[truncated]"
             messages.append(ToolMessage(content=text, tool_call_id=call["id"]))
+    if wrap_up:
+        return await _wrap_up(messages)
     return "Stopped: step limit reached before a final answer."
 
 
@@ -164,6 +196,11 @@ async def locator(state: AgentState) -> dict:
     return {"candidates": format_hits(hits), "candidate_files": files}
 
 
+def _with_feedback(user: str, state: AgentState) -> str:
+    """Append the orchestrator's hint when an agent is being re-run."""
+    return f"{user}\n\nNote from the orchestrator: {state['feedback']}" if state.get("feedback") else user
+
+
 async def investigator(state: AgentState) -> dict:
     user = f"Issue:\n{state['issue']}"
     if state.get("candidates"):
@@ -171,7 +208,7 @@ async def investigator(state: AgentState) -> dict:
             f"\n\nCandidate code from the repository ({state.get('source', 'repo')}), ranked by relevance. "
             f"These are starting points; verify them with the tools:\n{state['candidates']}"
         )
-    diagnosis = await _run_with_tools(INVESTIGATOR_PROMPT, user)
+    diagnosis = await _run_with_tools(INVESTIGATOR_PROMPT, _with_feedback(user, state), wrap_up=True)
     return {"diagnosis": diagnosis}
 
 
@@ -179,7 +216,7 @@ async def planner(state: AgentState) -> dict:
     user = f"Issue:\n{state['issue']}\n\nDiagnosis:\n{state['diagnosis']}"
     if state.get("candidate_files"):
         user += "\n\nFiles found by search (exact paths): " + ", ".join(state["candidate_files"])
-    return {"plan": await _run_with_tools(PLANNER_PROMPT, user)}
+    return {"plan": await _run_with_tools(PLANNER_PROMPT, _with_feedback(user, state), wrap_up=True)}
 
 
 async def coder(state: AgentState) -> dict:
@@ -187,7 +224,7 @@ async def coder(state: AgentState) -> dict:
 
     Falls back to proposing diffs as text when GitHub write access is unavailable.
     """
-    user = f"Issue:\n{state['issue']}\n\nPlan:\n{state['plan']}"
+    user = _with_feedback(f"Issue:\n{state['issue']}\n\nPlan:\n{state['plan']}", state)
     session = await start_pr_session(state["issue"], state.get("plan", ""))
     if session is None:
         reply = await _llm().ainvoke([SystemMessage(CODER_DIFF_PROMPT), HumanMessage(user)])

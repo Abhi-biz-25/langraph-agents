@@ -111,3 +111,47 @@ async def test_bad_parameters_hint_explains_what_was_wrong(run):
     result, llm = await run([bad, AIMessage(content="ok")])
     hint = llm.seen[1][-1].content
     assert "read_file" in hint and "missing properties" in hint and "required parameter" in hint
+
+
+@pytest.mark.asyncio
+async def test_unparsable_model_output_is_fed_back_and_the_run_continues(run):
+    bad = Exception(
+        "Error code: 400 - {'error': {'message': 'Parsing failed. The model generated output that could not be "
+        "parsed.', 'type': 'invalid_request_error', 'code': 'output_parse_failed'}}"
+    )
+    result, llm = await run([bad, AIMessage(content="final answer")])
+    assert result == "final answer"
+    assert "could not be parsed" in llm.seen[1][-1].content
+
+
+@pytest.mark.asyncio
+async def test_step_limit_without_wrap_up_is_a_failure(monkeypatch):
+    call = {"name": "t", "args": {"a": 1}, "id": "1"}
+    llm = FakeLLM([AIMessage(content="", tool_calls=[{**call, "args": {"a": i}, "id": str(i)}]) for i in range(8)])
+    monkeypatch.setattr(nodes, "_llm", lambda: llm)
+    monkeypatch.setattr(nodes.settings, "AGENT_MAX_STEPS", 3)
+
+    @tool
+    def t(a: int) -> str:
+        """test tool"""
+        return "nothing"
+
+    result = await nodes._run_with_tools("sys", "user", [t])
+    assert result.startswith("Stopped: step limit")
+
+
+@pytest.mark.asyncio
+async def test_step_limit_with_wrap_up_keeps_the_agents_answer(monkeypatch):
+    calls = [AIMessage(content="", tool_calls=[{"name": "t", "args": {"a": i}, "id": str(i)}]) for i in range(3)]
+    llm = FakeLLM([*calls, AIMessage(content="Add the column in the customer table.")])
+    monkeypatch.setattr(nodes, "_llm", lambda: llm)
+    monkeypatch.setattr(nodes.settings, "AGENT_MAX_STEPS", 3)
+
+    @tool
+    def t(a: int) -> str:
+        """test tool"""
+        return "nothing"
+
+    result = await nodes._run_with_tools("sys", "user", [t], wrap_up=True)
+    assert result == "Add the column in the customer table."
+    assert "no tool calls left" in llm.contents[-1][-1]

@@ -1,57 +1,51 @@
-"""Tests for the agents' write path, using a fake GitHub MCP (no network, no real repo)."""
+"""Tests for the agents' write path, using a fake GitHub client (no network, no real repo)."""
 
 import pytest
 from langraph import pr_tools
-from langraph.pr_tools import EditError, PRSession, apply_replacement, build_edit_tool, parse_file_result
+from langraph.github_api import GitHubError, GitHubPermissionError
+from langraph.pr_tools import EditError, PRSession, apply_replacement, build_edit_tool
 
 
-class FakeTool:
-    def __init__(self, handler):
-        self.handler = handler
+class FakeCall:
+    """Records the calls made to one method and lets a test make it fail."""
+
+    def __init__(self):
         self.calls: list[dict] = []
+        self.error: Exception | None = None
 
-    async def ainvoke(self, args):
-        self.calls.append(args)
-        return self.handler(args)
+    def record(self, **kw):
+        self.calls.append(kw)
+        if self.error:
+            raise self.error
 
 
 class FakeRepo:
-    """In-memory repo exposing the four MCP tools the session uses."""
+    """In-memory stand-in for GitHubClient: the same methods PRSession uses, no network."""
 
     def __init__(self, files: dict[str, str]):
         self.files = dict(files)
-        self.branches: set[str] = set()
-        self.create_branch = FakeTool(self._create_branch)
-        self.get_file_contents = FakeTool(self._get)
-        self.create_or_update_file = FakeTool(self._put)
-        self.create_pull_request = FakeTool(
-            lambda a: [{"type": "text", "text": '{"html_url":"https://github.com/o/r/pull/7"}'}]
-        )
+        self.create_branch_calls = FakeCall()
+        self.get_file_calls = FakeCall()
+        self.put_file_calls = FakeCall()
+        self.pull_request_calls = FakeCall()
 
-    def tools(self):
-        return {
-            "create_branch": self.create_branch,
-            "get_file_contents": self.get_file_contents,
-            "create_or_update_file": self.create_or_update_file,
-            "create_pull_request": self.create_pull_request,
-        }
+    async def create_branch(self, branch, from_branch):
+        self.create_branch_calls.record(branch=branch, from_branch=from_branch)
 
-    def _create_branch(self, a):
-        self.branches.add(a["branch"])
-        return "ok"
+    async def get_file(self, path, ref):
+        self.get_file_calls.record(path=path, ref=ref)
+        if path not in self.files:
+            raise GitHubError("GET contents -> 404: Not Found", 404)
+        return "a" * 40, self.files[path]
 
-    def _get(self, a):
-        if a["path"] not in self.files:
-            raise RuntimeError("not found")
-        return [
-            {"type": "text", "text": "successfully downloaded text file (SHA: " + "a" * 40 + ")"},
-            {"type": "text", "text": self.files[a["path"]]},
-        ]
+    async def put_file(self, path, content, message, branch, sha):
+        assert sha == "a" * 40
+        self.put_file_calls.record(path=path, branch=branch, message=message)
+        self.files[path] = content
 
-    def _put(self, a):
-        assert a["sha"] == "a" * 40
-        self.files[a["path"]] = a["content"]
-        return "ok"
+    async def create_pull_request(self, title, head, base, body):
+        self.pull_request_calls.record(title=title, head=head, base=base, body=body)
+        return "https://github.com/o/r/pull/7"
 
 
 CSS = "a {\n  --accent: blue;\n}\n.dark {\n  --accent: blue;\n}\n"
@@ -59,19 +53,12 @@ CSS = "a {\n  --accent: blue;\n}\n.dark {\n  --accent: blue;\n}\n"
 
 def make(files=None):
     repo = FakeRepo(files or {"frontend/index.css": CSS, "x.py": "print(1)\n"})
-    return repo, PRSession(issue="make it pink please", mcp=repo.tools(), plan="edit x.py frontend/index.css a.py b.py")
+    return repo, PRSession(issue="make it pink please", gh=repo, plan="edit x.py frontend/index.css a.py b.py")
 
 
 async def edit(session, **kw):
     args = {"path": "x.py", "old_text": "print(1)", "new_text": "print(2)", "replace_all": False} | kw
     return await build_edit_tool(session).ainvoke(args)
-
-
-def test_parse_file_result():
-    sha, content = parse_file_result(FakeRepo({"f": "hi"})._get({"path": "f"}))
-    assert (sha, content) == ("a" * 40, "hi")
-    with pytest.raises(ValueError):
-        parse_file_result([{"type": "text", "text": "directory listing"}])
 
 
 def test_branch_is_fixed_by_code():
@@ -85,10 +72,10 @@ async def test_edit_creates_branch_once_and_writes_to_it():
     repo, s = make()
     assert (await edit(s)).startswith("OK")
     await edit(s, old_text="print(2)", new_text="print(3)")
-    assert len(repo.create_branch.calls) == 1
-    put = repo.create_or_update_file.calls[-1]
+    assert len(repo.create_branch_calls.calls) == 1
+    put = repo.put_file_calls.calls[-1]
     assert put["branch"] == s.branch and put["branch"] != "main"
-    assert (put["owner"], put["repo"]) == ("acme", "demo")
+    assert repo.create_branch_calls.calls[0]["from_branch"] == "main"
     assert repo.files["x.py"] == "print(3)\n"
     assert s.edited_files == ["x.py"]
 
@@ -111,7 +98,7 @@ async def test_missing_text_and_noop_are_rejected():
     repo, s = make()
     assert (await edit(s, old_text="nope")).startswith("Error")
     assert (await edit(s, old_text="print(1)", new_text="print(1)")).startswith("Error")
-    assert not repo.create_or_update_file.calls and not repo.create_branch.calls  # no empty branch left behind
+    assert not repo.put_file_calls.calls and not repo.create_branch_calls.calls  # no empty branch left behind
 
 
 @pytest.mark.parametrize("path", [".env", "../etc/passwd", "models/x.gguf", ".git/config", "/.env"])
@@ -119,7 +106,7 @@ async def test_missing_text_and_noop_are_rejected():
 async def test_denied_paths(path):
     repo, s = make({"x.py": "1"})
     out = await edit(s, path=path)
-    assert out.startswith("Error") and not repo.create_or_update_file.calls and not repo.create_branch.calls
+    assert out.startswith("Error") and not repo.put_file_calls.calls and not repo.create_branch_calls.calls
 
 
 @pytest.mark.asyncio
@@ -136,43 +123,39 @@ async def test_open_pr_targets_base_from_branch_and_returns_url():
     await edit(s)
     url = await s.open_pull_request("diag", "plan", "DONE: changed x")
     assert url == "https://github.com/o/r/pull/7"
-    call = repo.create_pull_request.calls[0]
+    call = repo.pull_request_calls.calls[0]
     assert call["head"] == s.branch and call["base"] == "main"
     assert "diag" in call["body"] and "plan" in call["body"]
 
 
-def test_no_merge_or_delete_tool_is_ever_loaded():
-    assert not ({"merge_pull_request", "delete_file", "push_files"} & pr_tools._WRITE_MCP_TOOLS)
+def test_the_client_has_no_merge_or_delete_method():
+    """The model can never merge or delete: GitHubClient simply has no such method."""
+    from langraph.github_api import GitHubClient
 
-
-FORBIDDEN = [
-    {
-        "type": "text",
-        "text": "failed to create branch: POST https://api.github.com/repos/o/r/git/refs: "
-        "403 Resource not accessible by personal access token []",
-    }
-]
+    names = {n for n in dir(GitHubClient) if not n.startswith("_")}
+    assert not {n for n in names if any(w in n for w in ("merge", "delete", "push", "force"))}
 
 
 @pytest.mark.asyncio
-async def test_permission_error_returned_as_text_is_detected_and_stops_the_run():
-    """Regression: the MCP server returns a 403 as plain text, not an exception."""
+async def test_permission_error_is_detected_and_stops_the_run():
     repo, s = make()
-    repo.create_branch.handler = lambda a: FORBIDDEN
+    repo.create_branch_calls.error = GitHubPermissionError(
+        "POST /git/refs -> 403: Resource not accessible by personal access token", 403
+    )
     first = await edit(s)
     assert first.startswith("Error") and "not accessible" in first
     assert s.fatal and not s.branch_ready
     second = await edit(s)
     assert second.startswith("STOP")
-    assert len(repo.create_branch.calls) == 1  # no hammering
-    assert len(repo.get_file_contents.calls) == 1  # only the first attempt read the file; STOP did not
-    assert not repo.create_or_update_file.calls
+    assert len(repo.create_branch_calls.calls) == 1  # no hammering
+    assert len(repo.get_file_calls.calls) == 1  # only the first attempt read the file; STOP did not
+    assert not repo.put_file_calls.calls
 
 
 @pytest.mark.asyncio
-async def test_edit_failure_text_is_not_reported_as_success():
+async def test_edit_failure_is_not_reported_as_success():
     repo, s = make()
-    repo.create_or_update_file.handler = lambda a: [{"type": "text", "text": "failed to update file: 409 conflict"}]
+    repo.put_file_calls.error = GitHubError("PUT contents -> 409: conflict", 409)
     out = await edit(s)
     assert out.startswith("Error") and s.edited_files == []
 
@@ -181,7 +164,7 @@ async def test_edit_failure_text_is_not_reported_as_success():
 async def test_pr_creation_failure_raises():
     repo, s = make()
     await edit(s)
-    repo.create_pull_request.handler = lambda a: [{"type": "text", "text": "failed to create pull request: 403"}]
+    repo.pull_request_calls.error = GitHubError("POST /pulls -> 422: Validation Failed", 422)
     with pytest.raises(RuntimeError):
         await s.open_pull_request("d", "p", "s")
 
@@ -192,7 +175,7 @@ async def test_cannot_edit_files_the_plan_does_not_name():
     repo, s = make({"x.py": "print(1)\n", "README.md": "LICENSE\n"})
     out = await edit(s, path="README.md", old_text="LICENSE", new_text="TEST")
     assert out.startswith("Error") and "not mentioned" in out
-    assert not repo.create_branch.calls and not repo.create_or_update_file.calls
+    assert not repo.create_branch_calls.calls and not repo.put_file_calls.calls
 
 
 # ---- indentation-tolerant matching (a real incident: the model added a space copied from `N| ` output)
@@ -253,9 +236,9 @@ async def test_the_incident_end_to_end_through_the_tool():
 async def test_branch_is_created_only_after_the_edit_is_known_to_apply():
     repo, s = make()
     assert (await edit(s, old_text="not in the file")).startswith("Error")
-    assert not repo.create_branch.calls and not s.branch_ready  # nothing on GitHub yet
-    assert repo.get_file_contents.calls[0]["ref"] == "refs/heads/main"  # read from the base meanwhile
+    assert not repo.create_branch_calls.calls and not s.branch_ready  # nothing on GitHub yet
+    assert repo.get_file_calls.calls[0]["ref"] == "main"  # read from the base meanwhile
     assert (await edit(s)).startswith("OK")
-    assert len(repo.create_branch.calls) == 1
+    assert len(repo.create_branch_calls.calls) == 1
     await edit(s, old_text="print(2)", new_text="print(3)")
-    assert repo.get_file_contents.calls[-1]["ref"] == f"refs/heads/{s.branch}"  # now read from the branch
+    assert repo.get_file_calls.calls[-1]["ref"] == s.branch  # now read from the branch

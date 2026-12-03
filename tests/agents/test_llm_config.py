@@ -20,6 +20,6 @@ def test_hosted_endpoint_overrides_local(monkeypatch):
 
 
 def test_github_tools_that_duplicate_the_snapshot_are_not_given_to_the_model():
-    names = set(nodes.settings.GITHUB_MCP_TOOLS)
+    names = set(nodes.settings.GITHUB_READ_TOOLS)
     assert {"get_file_contents", "search_code"}.isdisjoint(names)  # the agents read code from the snapshot
-    assert {"list_commits", "get_commit", "list_issues", "issue_read"} <= names
+    assert {"list_commits", "get_commit", "list_issues", "get_issue"} <= names
